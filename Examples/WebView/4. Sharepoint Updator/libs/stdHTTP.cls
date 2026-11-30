@@ -10,6 +10,8 @@ Attribute VB_Exposed = False
 
 '@module
 '@description A class used to make HTTP requests.
+'@aidate 2026-11-30
+'@aidesc AI updated completion detection for empty Windows HTTP responses.
 '@example A simple synchronous HTTP request:
 '```vb
 'Dim req as stdHTTP: set req = stdHTTP.Create("http://www.google.com")
@@ -438,11 +440,7 @@ Public Property Get isFinished() As Boolean
     If This.HTTP.status = 204 Then 'No content
       isFinished = True
     Else
-      Dim testFinished as boolean: testFinished = This.HTTP.WaitForResponse(0.001)
-      if testFinished then
-        Dim bytes: bytes = This.HTTP.ResponseBody()
-        isFinished = bytes(0) >= 0
-      end if
+      isFinished = This.HTTP.WaitForResponse(0)
     End If
     Exit Property
 Skip:

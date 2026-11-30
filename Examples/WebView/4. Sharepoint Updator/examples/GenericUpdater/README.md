@@ -1,6 +1,28 @@
 # Generic SharePoint updater
 
-Range-driven Create/Update tool for arbitrary SharePoint lists. Point an Excel table at a site + list title, fill rows, and batch-write in chunks of 500.
+Range-driven Create/Update tool for SharePoint lists and document libraries. The Input worksheet batch-writes list items in chunks of 500. The File Upload worksheet handles documents and their metadata.
+
+## File Upload worksheet
+
+1. Enter the SharePoint site URL and document library display name. For uploads to an existing subfolder, enter its path relative to the library root, for example `Reports/2026`. Leave it blank for the library root.
+2. Select **Fetch Fields** to add writable library metadata columns. You can also add columns by display title or internal name. Text, Person and other fields use the cell rules below. For a Person field, enter a work email or site user ID.
+3. Fill the table with one file per row:
+
+   - **Create** requires a **Local File Path**, for example `C:\Reports\draft.pdf`. Fill in **New File Name and Extension** to upload under a different name. A blank name uses the local filename. An existing file with the same destination name causes the create to fail.
+   - **Update** requires the numeric **ID** shown in the library's ID column. Enter a **Local File Path** to replace the contents. Leave it blank for a metadata-only update. Leave **New File Name and Extension** blank on Update. The file stays in its current folder under its current name.
+
+4. Select **Run File Upload** and review **Outputs**. Both worksheet workflows write their latest results to Outputs in input row order.
+
+**Retain extension** defaults to **Yes**. When you enter a name without an extension, the uploader appends the last extension from the local filename. For example, `report.final.pdf` uploaded as `Approved` becomes `Approved.pdf`. An extension you enter, such as `.txt` in `Approved.txt`, takes precedence. If the local file has no extension, there is nothing to append. Choose **No** to use the supplied name as entered, including a name without an extension. Existing tables can still use the **SharePoint File Name** header.
+
+File contents are sent in one request per file and held in memory during the upload. SharePoint saves file contents and metadata in separate requests. **Partial** means the file write succeeded and a later step failed. If the item ID is shown, retry metadata changes as an **Update** with that ID and a blank **Local File Path**. If the ID is missing, look it up in the library first. After a file request times out, check SharePoint before retrying.
+
+```vb
+Dim added As Long: added = GenericUpdater.EnsureFileTableFields(SiteURL, LibraryTitle, Table)
+Dim results As Variant: results = GenericUpdater.UpdateFiles(SiteURL, LibraryTitle, Table.Range, "Reports/2026")
+'Use RetainExtension:=False to send the supplied name as entered.
+Call GenericUpdater.DumpResults(results, Dest)
+```
 
 ## Files
 

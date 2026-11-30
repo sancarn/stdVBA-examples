@@ -14,7 +14,7 @@ Attribute VB_Exposed = False
 'single-item and paged reads, in-place search, item create/update, batch operations, and
 'commit-payload orchestration with optional payload simplification.
 '@aidate 2026-11-26
-'@aidesc AI added batch response parsing including person lookups, and timed-out update verification.
+'@aidesc AI added batch response parsing including person lookups, timed-out update verification, and document library file operations.
 '@example ```vb
 'Dim auth As SharepointAuthenticator
 'Set auth = SharepointAuthenticator.Create("https://contoso.sharepoint.com")
@@ -1253,6 +1253,114 @@ End Function
 '---------------------------------------
 ' Internal helpers
 '---------------------------------------
+
+'Resolve the decoded root of a document library and append an optional folder path within it.
+'@param Subfolder - Slash-separated path relative to the library root.
+'@returns - Decoded server-relative path.
+Friend Function DocumentFolderPath(ByVal Subfolder As String) As String
+  Subfolder = Trim$(Subfolder)
+  If LenB(Subfolder) > 0 Then
+    Dim segment As Variant
+    For Each segment In Split(Subfolder, "/")
+      If segment = "" Or segment = "." Or segment = ".." Or InStr(segment, "\") > 0 Then
+        Err.Raise 5, "stdSharepointList::DocumentFolderPath", "Enter a folder relative to the library root, e.g. Reports/2026."
+      End If
+    Next
+  End If
+
+  Dim response As stdJSON
+  Set response = RequestJson(ListEndpoint("?$select=BaseType,RootFolder/ServerRelativePath&$expand=RootFolder"), "GET")
+  Dim d As stdJSON: Set d = JsonGetObject(response, "d")
+  If VariantToLong(d, "BaseType") <> 1 Then
+    Err.Raise 5, "stdSharepointList::DocumentFolderPath", "Select a document library."
+  End If
+  Dim root As stdJSON: Set root = JsonGetObject(d, "RootFolder")
+  Dim path As String: path = JsonGetString(JsonGetObject(root, "ServerRelativePath"), "DecodedUrl")
+  If LenB(path) = 0 Then Err.Raise 5, "stdSharepointList::DocumentFolderPath", "SharePoint did not return the library root path."
+  DocumentFolderPath = TrimTrailingSlash(path)
+  If LenB(Subfolder) > 0 Then DocumentFolderPath = DocumentFolderPath & "/" & Subfolder
+End Function
+
+'Upload a new file and return its library item ID. An existing file is never overwritten.
+'@param FolderPath - Decoded server-relative folder path.
+'@param FileName - Destination leaf name including extension.
+'@param FileBytes - Byte array, or an empty string for an empty file.
+'@param Created - Set to True once SharePoint confirms the upload, even if retrieving the ID fails.
+'@returns - Document library item ID.
+Friend Function DocumentAdd(ByVal FolderPath As String, ByVal FileName As String, _
+    ByVal FileBytes As Variant, ByRef Created As Boolean) As Long
+  Created = False
+  Dim url As String
+  url = This.SiteURL & "/_api/web/GetFolderByServerRelativePath(decodedUrl='" & EncodeFilePath(FolderPath) & _
+    "')/Files/AddUsingPath(decodedUrl='" & EncodeFilePath(FileName) & "',overwrite=false)"
+  Dim req As stdHTTP: Set req = SendFileBytes(url, FileBytes)
+  Created = True
+
+  Dim response As stdJSON: Set response = stdJSON.CreateFromString(req.ResponseText)
+  Dim d As stdJSON: Set d = JsonGetObject(response, "d")
+  Dim fileUrl As String: fileUrl = DocumentEndpointForGuid(JsonGetString(d, "UniqueId"))
+  Set response = RequestJson(fileUrl & "/ListItemAllFields?$select=Id", "GET")
+  DocumentAdd = VariantToLong(JsonGetObject(response, "d"), "Id")
+  If DocumentAdd <= 0 Then Err.Raise 5, "stdSharepointList::DocumentAdd", "SharePoint did not return the new item ID."
+End Function
+
+'Resolve a library item to its file endpoint using its stable file GUID.
+'@param ItemId - Document library item ID.
+'@returns - Absolute file REST endpoint.
+Friend Function DocumentEndpoint(ByVal ItemId As Long) As String
+  Dim response As stdJSON
+  Set response = RequestJson(ListItemsEndpoint("(" & CStr(ItemId) & ")/File?$select=UniqueId"), "GET")
+  DocumentEndpoint = DocumentEndpointForGuid(JsonGetString(JsonGetObject(response, "d"), "UniqueId"))
+End Function
+
+'Replace the bytes of an existing document.
+'@param FileEndpoint - Endpoint returned by DocumentEndpoint.
+'@param FileBytes - Byte array, or an empty string for an empty file.
+Friend Sub DocumentSetContents(ByVal FileEndpoint As String, ByVal FileBytes As Variant)
+  Call SendFileBytes(FileEndpoint & "/$value", FileBytes, "PUT")
+End Sub
+
+Private Function DocumentEndpointForGuid(ByVal fileGuid As String) As String
+  If LenB(fileGuid) = 0 Then Err.Raise 5, "stdSharepointList", "SharePoint did not return a file GUID for this document."
+  DocumentEndpointForGuid = This.SiteURL & "/_api/web/GetFileById('" & EscapeODataLiteral(fileGuid) & "')"
+End Function
+
+Private Function SendFileBytes(ByVal url As String, ByVal FileBytes As Variant, _
+    Optional ByVal overrideMethod As String = vbNullString) As stdHTTP
+  Dim headers As Variant: headers = BuildDefaultHeaders(True, "application/octet-stream")
+  stdHTTP.SetHeader headers, "X-RequestDigest", GetFormDigest()
+  If LenB(overrideMethod) > 0 Then stdHTTP.SetHeader headers, "X-HTTP-Method", overrideMethod
+
+  Dim options As Variant
+  options = stdHTTP.CreateOptions(Headers:=headers, EnableRedirects:=False, TimeoutMS:=TIMEOUT_MAX_MS)
+  options(stdHTTPOptionBody) = FileBytes
+  Dim req As stdHTTP: Set req = stdHTTP.Create(url, "POST", HTTPSync, options, This.Authenticator)
+  EnsureSuccess req, "stdSharepointList::SendFileBytes"
+  Set SendFileBytes = req
+End Function
+
+'Encode an OData path literal as UTF-8, keeping server-relative path separators.
+Private Function EncodeFilePath(ByVal path As String) As String
+  Dim stream As Object: Set stream = CreateObject("ADODB.Stream")
+  stream.Charset = "utf-8"
+  stream.Open
+  stream.WriteText EscapeODataLiteral(path)
+  stream.Position = 0
+  stream.Type = 1 'adTypeBinary
+  stream.Position = 3 'Skip the UTF-8 BOM.
+  Dim bytes() As Byte: bytes = stream.Read
+  stream.Close
+
+  Dim i As Long
+  For i = LBound(bytes) To UBound(bytes)
+    Select Case bytes(i)
+      Case 45, 46, 47, 48 To 57, 65 To 90, 95, 97 To 122, 126
+        EncodeFilePath = EncodeFilePath & Chr$(bytes(i))
+      Case Else
+        EncodeFilePath = EncodeFilePath & "%" & Right$("0" & Hex$(bytes(i)), 2)
+    End Select
+  Next
+End Function
 
  'Build the list items endpoint using a suffix segment/query.
 Private Function ListItemsEndpoint(ByVal suffix As String) As String

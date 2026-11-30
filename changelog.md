@@ -13,3 +13,6 @@
 - 2026-11-26 `GenericUpdater` FEATURE - Resolve distinct email addresses in SharePoint batches and report lookup errors on the affected rows.
 - 2026-11-26 `GenericUpdater` NOTE - Add a Documentation sheet to the workbook covering setup, cell values, field types, timeouts and the create recovery key.
 - 2026-11-30 `GenericUpdater` NOTE - Open the workbook on the Documentation sheet and place it before Input and Outputs.
+- 2026-11-30 `GenericUpdater` FEATURE - Add a File Upload worksheet to create documents under a chosen name, set document library fields, and update fields or replace file contents by library item ID.
+- 2026-11-30 `stdHTTP` FIX - Recognize completed Windows HTTP responses with empty bodies without waiting for a timeout.
+- 2026-11-30 `GenericUpdater` FIX - Retain the local file extension when a new name omits it. The File Upload tab offers a default-on setting and labels the destination column New File Name and Extension. Existing input tables can still use SharePoint File Name.

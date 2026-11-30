@@ -2,7 +2,7 @@ Attribute VB_Name = "GenericUpdater"
 
 '@module
 '@aidate 2026-11-26
-'@aidesc AI added timeout handling and batched person resolution with row-level errors.
+'@aidesc AI added timeout handling, batched person resolution with row-level errors, and document library uploads and updates with optional extension retention.
 '@description Range-based generic SharePoint list updater / creator.
 'Call order:
 '  1. stdSharepointAuthenticator.Create(SiteURL)
@@ -35,6 +35,14 @@ Option Explicit
 Private Const BATCH_SIZE As Long = 500
 Private Const RECOVERY_KEY As String = "__create_recovery_key__"
 Private Const CLEAR_TOKEN As String = "null"
+Private Const FILE_PATH_HEADER As String = "Local File Path"
+Private Const FILE_NAME_HEADER As String = "New File Name and Extension"
+Private Const LEGACY_FILE_NAME_HEADER As String = "SharePoint File Name"
+
+Private Type TFileColumns
+  LocalPath As Long
+  FileName As Long
+End Type
 
 Private Enum ERowOp
   RowOpUpdate = 1
@@ -78,6 +86,23 @@ Public Function UpdateList( _
   ByVal ListTitle As String, _
   ByVal PatchData As Range _
 ) As Variant
+  UpdateList = UpdateRows(SiteURL, ListTitle, PatchData, False, vbNullString, False)
+End Function
+
+'Upload files or update documents and their library fields from an Excel range.
+'@param SiteURL - Absolute SharePoint site URL.
+'@param LibraryTitle - Document library display title.
+'@param PatchData - Headered range with ID, Local File Path, New File Name and Extension (or SharePoint File Name), optional Type, and library fields.
+'@param Subfolder - Decoded slash-separated path relative to the library root. Blank uses the root.
+'@param RetainExtension - On create, append the local filename's last extension to a supplied name that has no extension. Defaults to True.
+'@returns Variant - 1-based 2D array with ID, SuccessFailure, and FailureReason. Partial indicates that the file write succeeded.
+Public Function UpdateFiles(ByVal SiteURL As String, ByVal LibraryTitle As String, ByVal PatchData As Range, _
+    Optional ByVal Subfolder As String = vbNullString, Optional ByVal RetainExtension As Boolean = True) As Variant
+  UpdateFiles = UpdateRows(SiteURL, LibraryTitle, PatchData, True, Subfolder, RetainExtension)
+End Function
+
+Private Function UpdateRows(ByVal SiteURL As String, ByVal ListTitle As String, ByVal PatchData As Range, _
+    ByVal documents As Boolean, ByVal Subfolder As String, ByVal retainExtension As Boolean) As Variant
   If PatchData Is Nothing Then
     Err.Raise 5, "GenericUpdater::UpdateList", "PatchData cannot be Nothing."
   End If
@@ -92,6 +117,14 @@ Public Function UpdateList( _
     Err.Raise 5, "GenericUpdater::UpdateList", "PatchData must contain a column named 'ID'."
   End If
   Dim typeCol As Long: typeCol = FindNamedColumn(patchValues, "Type")
+  Dim fileColumns As TFileColumns
+  If documents Then
+    fileColumns.LocalPath = FindNamedColumn(patchValues, FILE_PATH_HEADER)
+    fileColumns.FileName = FindNamedColumn(patchValues, FILE_NAME_HEADER, LEGACY_FILE_NAME_HEADER)
+    If fileColumns.LocalPath = 0 Or fileColumns.FileName = 0 Then
+      Err.Raise 5, "GenericUpdater::UpdateFiles", "Include the '" & FILE_PATH_HEADER & "' and '" & FILE_NAME_HEADER & "' columns."
+    End If
+  End If
 
   Dim dataRows As Long: dataRows = UBound(patchValues, 1) - 1
   Dim results As Variant: results = BuildEmptyResults(patchValues, idCol, dataRows)
@@ -102,6 +135,8 @@ Public Function UpdateList( _
 
   '3-4. List client + schema
   Dim list As stdSharepointList: Set list = stdSharepointList.CreateFromTitle(SiteURL, ListTitle, auth)
+  Dim folderPath As String
+  If documents Then folderPath = list.DocumentFolderPath(Subfolder)
   Dim schemaJson As stdJSON: Set schemaJson = list.FieldsFetchSchema()
 
   Dim fields() As TFieldSchema
@@ -113,7 +148,7 @@ Public Function UpdateList( _
   Dim unmatched As Collection: Set unmatched = New Collection
   Dim columns() As TColumnMap
   Dim colCount As Long: colCount = 0
-  Call MapColumns(patchValues, idCol, typeCol, fields, fieldCount, columns, colCount, unmatched, recovery)
+  Call MapColumns(patchValues, idCol, typeCol, fields, fieldCount, columns, colCount, unmatched, recovery, fileColumns)
 
   If unmatched.count > 0 Then
     Dim failReason As String: failReason = BuildUnmatchedReason(unmatched, ListTitle)
@@ -122,7 +157,7 @@ Public Function UpdateList( _
       results(i + 1, 2) = "Failure"
       results(i + 1, 3) = failReason
     Next
-    UpdateList = results
+    UpdateRows = results
     Exit Function
   End If
 
@@ -152,7 +187,13 @@ Public Function UpdateList( _
       Dim rowIssues As Collection: Set rowIssues = New Collection
       Dim itemId As Long: itemId = 0
       Dim rowOp As ERowOp: rowOp = RowOpUpdate
+      If documents Then
+        If IsBlankFileRow(patchValues, nextRow + 1) Then GoTo ContinueCandidate
+      End If
       ResolveRowOp patchValues, nextRow + 1, typeCol, rowOp, rowIssues
+      If documents And rowIssues.count = 0 Then
+        ValidateFileRow patchValues, nextRow + 1, idCol, rowOp, fileColumns, rowIssues
+      End If
       If rowIssues.count = 0 Then
         ValidateRow patchValues, nextRow + 1, idCol, rowOp, columns, colCount, updateRowById, itemId, rowIssues
       End If
@@ -168,6 +209,7 @@ Public Function UpdateList( _
         results(nextRow + 1, 2) = "Failure"
         results(nextRow + 1, 3) = JoinCollection(rowIssues, "; ")
       End If
+ContinueCandidate:
       nextRow = nextRow + 1
     Loop
 
@@ -183,6 +225,9 @@ Public Function UpdateList( _
       If rowIssues.count > 0 Then
         results(rowIndex + 1, 2) = "Failure"
         results(rowIndex + 1, 3) = JoinCollection(rowIssues, "; ")
+      ElseIf documents Then
+        If rowOp = RowOpUpdate Then updateRowById.Add CStr(itemId), rowIndex
+        WriteFileRow list, folderPath, patchValues, rowIndex + 1, fileColumns, rowOp, itemId, dataObj, results, retainExtension
       Else
         validRowIndexes.Add rowIndex
         If rowOp = RowOpCreate Then
@@ -204,7 +249,7 @@ Public Function UpdateList( _
   Loop
 
   If updatePayloads.Length = 0 And createPayloads.Length = 0 Then
-    UpdateList = results
+    UpdateRows = results
     Exit Function
   End If
 
@@ -236,12 +281,12 @@ Public Function UpdateList( _
     End If
   Next
 
-  UpdateList = results
+  UpdateRows = results
   Application.StatusBar = False
 End Function
 
-'Dump an UpdateList results array to a sheet starting at Dest.
-'@param Results - 1-based 2D array from UpdateList.
+'Dump an UpdateList or UpdateFiles results array to a sheet starting at Dest.
+'@param Results - 1-based 2D array from UpdateList or UpdateFiles.
 '@param Dest - Top-left destination cell.
 Public Sub DumpResults(ByVal results As Variant, ByVal Dest As Range)
   If Dest Is Nothing Then
@@ -267,6 +312,20 @@ Public Function EnsureTableFields( _
   ByVal ListTitle As String, _
   ByVal Table As ListObject _
 ) As Long
+  EnsureTableFields = EnsureColumns(SiteURL, ListTitle, Table, False)
+End Function
+
+'Append writable document library fields to a file upload table, preserving its data.
+'@param SiteURL - Absolute SharePoint site URL.
+'@param LibraryTitle - Document library display title.
+'@param Table - Excel ListObject with file operations and library fields.
+'@returns - Number of columns added.
+Public Function EnsureFileTableFields(ByVal SiteURL As String, ByVal LibraryTitle As String, ByVal Table As ListObject) As Long
+  EnsureFileTableFields = EnsureColumns(SiteURL, LibraryTitle, Table, True)
+End Function
+
+Private Function EnsureColumns(ByVal SiteURL As String, ByVal ListTitle As String, ByVal Table As ListObject, _
+    ByVal documents As Boolean) As Long
   If Table Is Nothing Then
     Err.Raise 5, "GenericUpdater::EnsureTableFields", "Table cannot be Nothing."
   End If
@@ -275,6 +334,7 @@ Public Function EnsureTableFields( _
   Call auth.protEnsureAuthenticated
 
   Dim list As stdSharepointList: Set list = stdSharepointList.CreateFromTitle(SiteURL, ListTitle, auth)
+  If documents Then Call list.DocumentFolderPath(vbNullString)
   Dim schemaJson As stdJSON: Set schemaJson = list.FieldsFetchSchema()
 
   Dim fields() As TFieldSchema
@@ -296,13 +356,27 @@ Public Function EnsureTableFields( _
     added = added + 1
   End If
 
+  If documents Then
+    If FindListColumn(Table, FILE_PATH_HEADER) Is Nothing Then
+      Call InsertListColumn(Table, FILE_PATH_HEADER, Table.ListColumns.Count + 1)
+      added = added + 1
+    End If
+    If FindListColumn(Table, FILE_NAME_HEADER, LEGACY_FILE_NAME_HEADER) Is Nothing Then
+      Call InsertListColumn(Table, FILE_NAME_HEADER, Table.ListColumns.Count + 1)
+      added = added + 1
+    End If
+  End If
+
   Dim i As Long
   For i = 1 To fieldCount
     If Not fields(i).Writable Then GoTo ContinueField
     If fields(i).Hidden Then GoTo ContinueField
-    If ListHasFieldColumn(Table, fields(i)) Then GoTo ContinueField
+    If documents And IsFileNameField(fields(i)) Then GoTo ContinueField
+    If ListHasFieldColumn(Table, fields(i), documents) Then GoTo ContinueField
 
     Dim header As String: header = FieldHeaderName(fields(i))
+    If documents And IsFileControlHeader(header) Then header = fields(i).InternalName
+    If documents And IsFileControlHeader(header) Then GoTo ContinueField
     If LenB(header) = 0 Then GoTo ContinueField
     If StrComp(header, "Type", vbTextCompare) = 0 Then GoTo ContinueField
     If StrComp(header, "ID", vbTextCompare) = 0 Then GoTo ContinueField
@@ -313,8 +387,139 @@ Public Function EnsureTableFields( _
 ContinueField:
   Next
 
-  EnsureTableFields = added
+  EnsureColumns = added
 End Function
+
+'Write a document first and merge its item fields once the library item ID is known.
+Private Sub WriteFileRow(ByVal list As stdSharepointList, ByVal folderPath As String, _
+    ByRef patchValues As Variant, ByVal sheetRow As Long, ByRef fileColumns As TFileColumns, _
+    ByVal rowOp As ERowOp, ByVal itemId As Long, ByVal data As stdJSON, ByRef results As Variant, ByVal retainExtension As Boolean)
+  Dim stage As String
+  Dim fileWritten As Boolean
+  On Error GoTo Failed
+
+  Dim localPath As String: localPath = Trim$(CStr(patchValues(sheetRow, fileColumns.LocalPath)))
+  Dim fileName As String: fileName = Trim$(CStr(patchValues(sheetRow, fileColumns.FileName)))
+  Dim fileBytes As Variant
+  If rowOp = RowOpCreate Then results(sheetRow, 1) = vbNullString
+  If LenB(localPath) > 0 Then
+    stage = "Read local file"
+    fileBytes = ReadLocalFile(localPath)
+  End If
+
+  If rowOp = RowOpCreate Then
+    Dim localName As String: localName = LocalFileName(localPath)
+    If LenB(fileName) = 0 Then
+      fileName = localName
+    ElseIf retainExtension And LenB(FileExtension(fileName)) = 0 Then
+      fileName = fileName & FileExtension(localName)
+    End If
+    stage = "Upload '" & fileName & "'"
+    itemId = list.DocumentAdd(folderPath, fileName, fileBytes, fileWritten)
+    results(sheetRow, 1) = itemId
+  Else
+    stage = "Find document by ID"
+    Dim fileEndpoint As String: fileEndpoint = list.DocumentEndpoint(itemId)
+    If LenB(localPath) > 0 Then
+      stage = "Replace file contents"
+      list.DocumentSetContents fileEndpoint, fileBytes
+      fileWritten = True
+    End If
+  End If
+
+  If data.Length > 0 Then
+    stage = "Update document metadata"
+    Call list.ItemSet(itemId, data)
+  End If
+  results(sheetRow, 2) = "Success"
+  Exit Sub
+Failed:
+  Dim details As String: details = Err.Description
+  If fileWritten Then
+    results(sheetRow, 2) = "Partial"
+    If itemId = 0 Then
+      details = "File uploaded. Find its ID in the library before retrying. " & details
+    Else
+      details = "File contents saved. Check metadata and retry by ID with a blank Local File Path if needed. " & details
+    End If
+  Else
+    results(sheetRow, 2) = "Failure"
+    If stage = "Replace file contents" Or Left$(stage, 8) = "Upload '" Then
+      details = details & " Check the library before retrying."
+    End If
+  End If
+  results(sheetRow, 3) = stage & ": " & details
+End Sub
+
+Private Function LocalFileName(ByVal localPath As String) As String
+  LocalFileName = Mid$(localPath, InStrRev(localPath, "\") + 1)
+End Function
+
+'Return the last suffix, including its dot. A leading dot alone is part of the base name.
+Private Function FileExtension(ByVal fileName As String) As String
+  Dim dotPosition As Long: dotPosition = InStrRev(fileName, ".")
+  If dotPosition > 1 And dotPosition < Len(fileName) Then FileExtension = Mid$(fileName, dotPosition)
+End Function
+
+'Read the file as bytes so binary data is sent without text conversion.
+Private Function ReadLocalFile(ByVal localPath As String) As Variant
+  Dim stream As Object: Set stream = CreateObject("ADODB.Stream")
+  stream.Type = 1 'adTypeBinary
+  stream.Open
+  stream.LoadFromFile localPath
+  If stream.Size = 0 Then
+    ReadLocalFile = vbNullString
+  Else
+    ReadLocalFile = stream.Read
+  End If
+  stream.Close
+End Function
+
+Private Function IsBlankFileRow(ByRef patchValues As Variant, ByVal sheetRow As Long) As Boolean
+  Dim col As Long
+  For col = 1 To UBound(patchValues, 2)
+    If IsError(patchValues(sheetRow, col)) Then Exit Function
+    If Not IsBlankCell(patchValues(sheetRow, col)) Then Exit Function
+  Next
+  IsBlankFileRow = True
+End Function
+
+Private Sub ValidateFileRow(ByRef patchValues As Variant, ByVal sheetRow As Long, ByVal idCol As Long, _
+    ByVal rowOp As ERowOp, ByRef fileColumns As TFileColumns, ByVal issues As Collection)
+  Dim pathValue As Variant: pathValue = patchValues(sheetRow, fileColumns.LocalPath)
+  Dim nameValue As Variant: nameValue = patchValues(sheetRow, fileColumns.FileName)
+  If IsError(pathValue) Or IsError(nameValue) Then
+    issues.Add "File path or name contains an Excel error"
+    Exit Sub
+  End If
+
+  Dim localPath As String: localPath = Trim$(CStr(pathValue))
+  If LenB(localPath) > 0 Then
+    If Not (localPath Like "[A-Za-z]:\?*" Or localPath Like "\\?*\?*") Then
+      issues.Add "Local File Path must be an absolute Windows path"
+    End If
+  End If
+
+  Dim fileName As String: fileName = Trim$(CStr(nameValue))
+  If rowOp = RowOpCreate Then
+    If LenB(localPath) = 0 Then issues.Add "Local File Path is required on Create"
+    If LenB(fileName) = 0 Then fileName = LocalFileName(localPath)
+    If LenB(fileName) = 0 Or fileName = "." Or fileName = ".." Or InStr(fileName, "/") > 0 Or InStr(fileName, "\") > 0 Then
+      issues.Add FILE_NAME_HEADER & " must be a single file name"
+    End If
+  Else
+    If LenB(fileName) > 0 Then issues.Add FILE_NAME_HEADER & " applies to Create rows only"
+    Dim rawId As Variant: rawId = patchValues(sheetRow, idCol)
+    If Not IsError(rawId) Then
+      If IsNumeric(rawId) Then
+        Dim numberId As Double: numberId = CDbl(rawId)
+        If numberId <> Fix(numberId) Or numberId > 2147483647# Or numberId < 1 Then
+          issues.Add "ID must be a positive integer within the SharePoint item ID range"
+        End If
+      End If
+    End If
+  End If
+End Sub
 
 '---------------------------------------
 ' Batch runners
@@ -640,7 +845,8 @@ Private Sub MapColumns( _
   ByRef columns() As TColumnMap, _
   ByRef colCount As Long, _
   ByVal unmatched As Collection, _
-  ByVal recovery As stdJSON _
+  ByVal recovery As stdJSON, _
+  ByRef fileColumns As TFileColumns _
 )
   colCount = 0
   Erase columns
@@ -648,7 +854,7 @@ Private Sub MapColumns( _
 
   Dim c As Long
   For c = LBound(patchValues, 2) To UBound(patchValues, 2)
-    If c = idCol Or c = typeCol Then GoTo ContinueCol
+    If c = idCol Or c = typeCol Or c = fileColumns.LocalPath Or c = fileColumns.FileName Then GoTo ContinueCol
     Dim header As String: header = Trim$(CStr(patchValues(1, c)))
     If LenB(header) = 0 Then GoTo ContinueCol
 
@@ -659,6 +865,9 @@ Private Sub MapColumns( _
          StrComp(header, recovery("EntityPropertyName"), vbTextCompare) = 0 Then GoTo ContinueCol
     End If
     Dim schemaIndex As Long: schemaIndex = FindWritableFieldIndex(header, fields, fieldCount)
+    If schemaIndex > 0 And fileColumns.LocalPath > 0 Then
+      If IsFileNameField(fields(schemaIndex)) Then schemaIndex = 0
+    End If
     If schemaIndex = 0 Then
       unmatched.Add header
     Else
@@ -704,10 +913,23 @@ Private Function FieldHeaderName(ByRef field As TFieldSchema) As String
   End If
 End Function
 
-Private Function ListHasFieldColumn(ByVal Table As ListObject, ByRef field As TFieldSchema) As Boolean
+Private Function IsFileNameField(ByRef field As TFieldSchema) As Boolean
+  IsFileNameField = field.FieldType = SharePointFieldFile Or StrComp(field.InternalName, "FileLeafRef", vbTextCompare) = 0
+End Function
+
+Private Function IsFileControlHeader(ByVal header As String) As Boolean
+  Select Case LCase$(header)
+    Case LCase$(FILE_PATH_HEADER), LCase$(FILE_NAME_HEADER), LCase$(LEGACY_FILE_NAME_HEADER), "type", "id"
+      IsFileControlHeader = True
+  End Select
+End Function
+
+Private Function ListHasFieldColumn(ByVal Table As ListObject, ByRef field As TFieldSchema, _
+    ByVal documents As Boolean) As Boolean
   Dim col As ListColumn
   For Each col In Table.ListColumns
     Dim header As String: header = Trim$(CStr(col.Name))
+    If documents And IsFileControlHeader(header) Then GoTo ContinueColumn
     If StrComp(header, field.InternalName, vbTextCompare) = 0 Then
       ListHasFieldColumn = True
       Exit Function
@@ -718,6 +940,7 @@ Private Function ListHasFieldColumn(ByVal Table As ListObject, ByRef field As TF
         Exit Function
       End If
     End If
+ContinueColumn:
   Next
 End Function
 
